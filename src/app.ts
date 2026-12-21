@@ -1,4 +1,4 @@
-import express, { Express, Request, Response } from 'express';
+﻿import express, { Express, Request, Response } from 'express';
 import cors from 'cors';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
@@ -19,6 +19,8 @@ import { securityMiddleware, validateEnvSecurity } from './middlewares/security.
 import { tenantMiddleware } from './middlewares/tenant.middleware.js';
 import { optionalAuth } from './middlewares/auth.middleware.js';
 import { amgRouter, mountAmgAuthMiddleware } from './sso/amgSso.js';
+import { verifyControlCenterRequest } from './sso/controlCenterMetrics.js';
+import { getGlobalStats } from './modules/super-admin/super-admin.service.js';
 import { validateEmailConfig } from './shared/email.service.js';
 import { requestLogger } from './middlewares/requestLogger.middleware.js';
 import { correlationIdMiddleware } from './middlewares/correlationId.middleware.js';
@@ -138,6 +140,78 @@ app.get('/health', healthHandler);
 app.get('/api/health', healthHandler);
 app.get('/health/live', livenessHandler);
 app.get('/api/health/live', livenessHandler);
+function verifyCC(req: Request, res: Response, actionId?: string, body?: unknown): boolean {
+  const secret = process.env.CC_VITARIA_METRICS_SECRET || process.env.AMG_CONTROL_CENTER_METRICS_SECRET;
+  if (!verifyControlCenterRequest(req.query as Record<string, unknown>, 'vitaria', secret, actionId, body)) { res.status(403).end(); return false; }
+  return true;
+}
+app.get('/api/control-center/v2/health', (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  res.json({version:2,product:'vitaria',status:'ok',generatedAt:new Date().toISOString()});
+});
+app.get('/api/control-center/v1/summary', async (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  try {
+    const stats = await getGlobalStats();
+    res.json({status:'ok',slug:'vitaria',generatedAt:new Date().toISOString(),summary:{clinicsTotal:stats.total_tenants,clinicsActive:stats.active_tenants}});
+  } catch { res.status(503).json({status:'degraded'}); }
+});
+app.get('/api/control-center/v2/summary', async (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  try {
+    const stats = await getGlobalStats() as any;
+    res.json({version:2,contractVersion:2,product:'vitaria',installationId:'vitaria-default',environment:process.env.NODE_ENV==='production'?'production':'development',generatedAt:new Date().toISOString(),status:'ok',organizations:{provisioned:stats.total_tenants??null,withData:null,active30d:null,linked:null,unlinked:null},metrics:[{key:'clinics.total',value:Number(stats.total_tenants||0),unit:'count',period:'all_time'},{key:'clinics.active',value:Number(stats.active_tenants||0),unit:'count',period:'current'},{key:'users.total',value:Number(stats.total_users||0),unit:'count',period:'all_time'},{key:'appointments.total',value:Number(stats.total_bookings||0),unit:'count',period:'all_time'}].filter((m:any)=>Number.isFinite(m.value)),capabilities:['summary','organizations','sections'],sections:['overview','clinics']});
+  } catch { res.status(503).json({status:'degraded',version:2,product:'vitaria'}); }
+});
+app.get('/api/control-center/v2/organizations', async (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  try {
+    const limit=Math.min(200,Math.max(1,Number(req.query?.limit||50)||50));
+    const offset=Math.max(0,Number(req.query?.cursor||0)||0);
+    const tenants = tenantService.getAll() || [];
+    const all = tenants.map((t:any)=>({localOrgId:String(t.id),coreOrgId:t.sso_org_id||t.ssoOrgId||null,status:t.activo===false?'inactive':'active',lastBusinessActivityAt:t.updated_at||t.updatedAt||t.created_at||t.createdAt||null,metrics:{users:null,appointments:null},plan:t.plan||null}));
+    const items = all.slice(offset,offset+limit);
+    const next = offset+limit < all.length ? String(offset+limit) : null;
+    res.json({version:2,product:'vitaria',generatedAt:new Date().toISOString(),items,total:all.length,limit,offset,nextCursor:next});
+  } catch { res.status(503).json({status:'degraded',version:2,product:'vitaria'}); }
+});
+app.get('/api/control-center/v2/usage', async (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  res.json({version:2,product:'vitaria',generatedAt:new Date().toISOString(),window:'last_90_days',series:[],coverage:'not_implemented_safe'});
+});
+app.get('/api/control-center/v2/sections/:sectionId', async (req: Request, res: Response) => {
+  if (!verifyCC(req,res)) return;
+  const sectionId = String(req.params.sectionId || '');
+  if (!['overview','clinics'].includes(sectionId)) { res.status(404).json({status:'error',message:'Sección no registrada.'}); return; }
+  try {
+    const base = {version:2,contractVersion:2,product:'vitaria',installationId:'vitaria-default',environment:process.env.NODE_ENV==='production'?'production':'development',generatedAt:new Date().toISOString(),sectionId};
+    if (sectionId === 'overview') {
+      const stats = await getGlobalStats() as any;
+      const active = Number(stats.active_tenants||0);
+      res.json({...base,title:'Resumen de clínicas',description:'Conteos agregados; sin fichas clínicas ni datos de pacientes.',coverage:'partial',blocks:[
+        {id:'clinicas-totales',kind:'kpi',metricKey:'clinics.total',value:Number(stats.total_tenants||0),unit:'count',period:'all_time',coverage:'measured'},
+        {id:'clinicas-activas',kind:'kpi',metricKey:'clinics.active',value:active,unit:'count',period:'current',coverage:'measured'},
+        {id:'usuarios',kind:'kpi',metricKey:'users.total',value:Number(stats.total_users||0),unit:'count',period:'all_time',coverage:'measured'},
+        {id:'reservas',kind:'kpi',metricKey:'appointments.total',value:Number(stats.total_bookings||0),unit:'count',period:'all_time',coverage:'measured'},
+        {id:'estado-clinicas',kind:'distribution',items:[{label:'Activas',value:active,unit:'count'},{label:'Inactivas',value:Math.max(0,Number(stats.total_tenants||0)-active),unit:'count'}],coverage:'measured'},
+      ]}); return;
+    }
+    const tenants = (tenantService.getAll() || []) as any[];
+    res.json({...base,title:'Clínicas',description:'Clínicas locales vinculadas a Core; sin nombres de pacientes ni correos de terceros.',coverage:'partial',blocks:[
+      {id:'clinicas',kind:'table',columns:[{key:'localOrgId',label:'ID local'},{key:'coreOrgId',label:'ID Core'},{key:'status',label:'Estado'},{key:'plan',label:'Plan'},{key:'lastBusinessActivityAt',label:'Última actividad'}],rows:tenants.slice(0,100).map((t:any)=>({localOrgId:String(t.id||''),coreOrgId:t.sso_org_id||t.ssoOrgId||null,status:t.activo===false?'inactive':'active',plan:t.plan||null,lastBusinessActivityAt:t.updated_at||t.updatedAt||t.created_at||t.createdAt||null})),coverage:'partial'},
+    ]}); return;
+  } catch { res.status(503).json({status:'degraded',version:2,product:'vitaria'}); }
+});
+app.post('/api/control-center/v2/actions/:actionId', async (req: Request, res: Response) => {
+  const actionId = String(req.params.actionId || '');
+  if (!/^[a-z][a-z0-9._-]{2,63}$/.test(actionId)) return res.status(400).json({status:'error',message:'Acción inválida.'});
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+  if (!verifyCC(req,res,actionId,body)) return;
+  if (body.actionId !== actionId) return res.status(400).json({status:'error',message:'Acción no coincide.'});
+  if (body.target !== 'vitaria') return res.status(400).json({status:'error',message:'Target no coincide.'});
+  if (actionId === 'collector.health.check') return res.json({actionId,target:'vitaria',status:'ok',correlationId:String(body.correlationId||''),idempotencyKey:String(body.idempotencyKey||''),message:'Producto saludable.',data:{state:'up',product:'vitaria'},completedAt:new Date().toISOString()});
+  return res.status(404).json({status:'error',actionId,target:'vitaria',message:'Acción no habilitada para este producto.',completedAt:new Date().toISOString()});
+});
 
 app.get('/metrics', metricsHandler);
 app.get('/api/metrics', metricsHandler);
@@ -176,8 +250,8 @@ const frontendPath = resolve(__dirname, '../frontend/dist');
 const indexPath = resolve(frontendPath, 'index.html');
 
 if (process.env.NODE_ENV === 'production') {
-  // Los assets del build quedan públicos; el shell SPA y las rutas de cliente
-  // pasan por el guard SSO (ver más abajo), por eso no servimos index.html acá.
+  // Los assets del build quedan pÃºblicos; el shell SPA y las rutas de cliente
+  // pasan por el guard SSO (ver mÃ¡s abajo), por eso no servimos index.html acÃ¡.
   app.use(express.static(frontendPath, { index: false }));
 }
 
@@ -246,7 +320,7 @@ const phiWriteLimiter = rateLimit({
 
 app.use(globalLimiter);
 
-// Limiter for the only remaining credential-ish endpoint: el alta por invitación.
+// Limiter for the only remaining credential-ish endpoint: el alta por invitaciÃ³n.
 // El login/refresh/logout locales se retiraron (los maneja el Core).
 app.use('/api/auth/register', authLimiter);
 
@@ -311,13 +385,13 @@ const runMigration = async (): Promise<void> => {
         `CREATE TABLE IF NOT EXISTS _migrations (id SERIAL PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL, applied_at TIMESTAMP DEFAULT NOW())`
       );
       await pool.query('DELETE FROM _migrations');
-      logger.info('Migraciones previas limpiadas para re-ejecución');
+      logger.info('Migraciones previas limpiadas para re-ejecuciÃ³n');
     }
   }
 
   const migrationsDir = resolve(__dirname, '../db/migrations');
   if (!fs.existsSync(migrationsDir)) {
-    logger.warn(`[MIGRATION] directorio de migraciones NO encontrado: ${migrationsDir} — se omiten migraciones`);
+    logger.warn(`[MIGRATION] directorio de migraciones NO encontrado: ${migrationsDir} â€” se omiten migraciones`);
     return;
   }
 
@@ -327,7 +401,7 @@ const runMigration = async (): Promise<void> => {
 
   if (!exists) {
     await pool.query('DELETE FROM _migrations');
-    logger.info('Migraciones previas limpiadas para re-ejecución');
+    logger.info('Migraciones previas limpiadas para re-ejecuciÃ³n');
   }
 
   const appliedRes = await pool.query('SELECT name FROM _migrations');
@@ -341,26 +415,26 @@ const runMigration = async (): Promise<void> => {
     const already = await pool.query('SELECT 1 FROM _migrations WHERE name = $1', [file]);
     if (already.rows.length > 0) continue;
 
-    logger.info(`Aplicando migración ${file}...`);
+    logger.info(`Aplicando migraciÃ³n ${file}...`);
     const sql = fs.readFileSync(resolve(migrationsDir, file), 'utf-8');
     const MAX_MIGRATION_ATTEMPTS = 3;
     for (let attempt = 1; attempt <= MAX_MIGRATION_ATTEMPTS; attempt++) {
       try {
         await pool.query(sql);
         await pool.query('INSERT INTO _migrations (name) VALUES ($1)', [file]);
-        logger.info(`Migración ${file} aplicada`);
+        logger.info(`MigraciÃ³n ${file} aplicada`);
         break;
       } catch (migErr) {
         const isLastAttempt = attempt === MAX_MIGRATION_ATTEMPTS;
         const reason = (migErr as Error).message;
-        logger.error(`Error en migración ${file} (intento ${attempt}/${MAX_MIGRATION_ATTEMPTS})`, {
+        logger.error(`Error en migraciÃ³n ${file} (intento ${attempt}/${MAX_MIGRATION_ATTEMPTS})`, {
           error: reason,
           sql: sql.slice(0, 200),
         });
         if (isLastAttempt) {
           logger.error(
-            `Migración ${file} NO aplicada (${reason}). No se bloquean migraciones posteriores; ` +
-            `se reintentará automáticamente en el próximo arranque.`
+            `MigraciÃ³n ${file} NO aplicada (${reason}). No se bloquean migraciones posteriores; ` +
+            `se reintentarÃ¡ automÃ¡ticamente en el prÃ³ximo arranque.`
           );
           break;
         }
@@ -369,8 +443,8 @@ const runMigration = async (): Promise<void> => {
     }
   }
 
-  // Reconciliación: si una migración quedó registrada pero su tabla principal no
-  // existe (ej. boot previo falló a medias), se re-aplica.
+  // ReconciliaciÃ³n: si una migraciÃ³n quedÃ³ registrada pero su tabla principal no
+  // existe (ej. boot previo fallÃ³ a medias), se re-aplica.
   const RECONCILE: Array<{ file: string; table: string }> = [
     { file: '012_booking_status_history.sql', table: 'booking_status_history' },
   ];
@@ -382,7 +456,7 @@ const runMigration = async (): Promise<void> => {
       [rec.table]
     )).rows.length > 0;
     if (registered && !tablePresent) {
-      logger.warn(`[MIGRATION] ${rec.file} registrada pero tabla "${rec.table}" no existe — re-aplicando`);
+      logger.warn(`[MIGRATION] ${rec.file} registrada pero tabla "${rec.table}" no existe â€” re-aplicando`);
       const sql = fs.readFileSync(resolve(migrationsDir, rec.file), 'utf-8');
       await pool.query(sql);
       logger.info(`[MIGRATION] ${rec.file} re-aplicada correctamente`);
@@ -412,11 +486,11 @@ const startServer = async (): Promise<void> => {
       if (process.env.NODE_ENV === 'production') {
         const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN || '';
         if (!mpToken.startsWith('APP_USR-')) {
-          logger.error('████████████████████████████████████████████████████████████████');
-          logger.error('█ CRITICAL: MERCADOPAGO_ACCESS_TOKEN no configurada            █');
-          logger.error('█ El sistema SaaS NO procesará pagos reales                    █');
-          logger.error('█ Configure APP_USR-... en las variables de entorno            █');
-          logger.error('████████████████████████████████████████████████████████████████');
+          logger.error('â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ');
+          logger.error('â–ˆ CRITICAL: MERCADOPAGO_ACCESS_TOKEN no configurada            â–ˆ');
+          logger.error('â–ˆ El sistema SaaS NO procesarÃ¡ pagos reales                    â–ˆ');
+          logger.error('â–ˆ Configure APP_USR-... en las variables de entorno            â–ˆ');
+          logger.error('â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ');
           global.mercadopagoWarning = true;
         }
       }
@@ -441,7 +515,7 @@ const startServer = async (): Promise<void> => {
         await pool.query(`ALTER DATABASE "${dbName}" SET idle_in_transaction_session_timeout = 60000`);
         logger.info('Database timeouts configured');
       } catch {
-        logger.warn('Could not set database-wide timeouts (non-superuser) — OK');
+        logger.warn('Could not set database-wide timeouts (non-superuser) â€” OK');
       }
 
       step('runMigration');
@@ -460,7 +534,7 @@ const startServer = async (): Promise<void> => {
       try {
         await pool.query(`SELECT set_tenant_id('default')`);
       } catch {
-        // Managed PostgreSQL may not support custom GUCs — non-fatal
+        // Managed PostgreSQL may not support custom GUCs â€” non-fatal
       }
       const seedsEnabled = process.env.NODE_ENV !== 'production' || process.env.RUN_SEEDS === 'true';
       if (seedsEnabled) {
@@ -496,7 +570,7 @@ const startServer = async (): Promise<void> => {
         await spreadSeedDates();
         markSeedComplete();
       } else {
-        logger.info('[STARTUP] Seeds de demo deshabilitados en producción (RUN_SEEDS=true para forzar)');
+        logger.info('[STARTUP] Seeds de demo deshabilitados en producciÃ³n (RUN_SEEDS=true para forzar)');
         markSeedComplete();
       }
 
@@ -582,3 +656,4 @@ if (process.env.NODE_ENV !== 'test') {
     process.exit(1);
   });
 }
+
